@@ -1232,7 +1232,7 @@ class LTX2:
             video_conditioning.append((ref_video, 0, control_strength))
             msr_video_conditioning = True
         elif not editanything and "I" in video_prompt_type and "F" not in video_prompt_type and "K" not in video_prompt_type and input_ref_images is not None:
-            ref_frame_count = self.model_def.get("ltx2_ic_lora_ref_video_frames", 1)
+            ref_frame_count = self.model_def.get("ltx2_ic_lora_ref_video_frames", frame_num)
             ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
             if ref_video is not None:
                 if video_conditioning is None:

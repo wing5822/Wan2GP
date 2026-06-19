@@ -538,6 +538,7 @@ class family_handler:
                 control_choices += [("Transfer Human Motion", "PVG"), ("Transfer Human Motion With Pose Alignment", "OVG"), ("Transfer Depth", "DVG"), ("Transfer Canny Edges", "EVG"), ("LTX2 Raw Format / Control Video for Ic Lora", "VG")]
                 if base_model_type == "ltx2_22B":
                     control_choices += [("Convert SDR to HDR (IC-LoRA)", f"V&G")]
+                control_choices += [("Set Reference Image for IC-LoRA (Ingredients)", "I")]
                 control_choices += [("Inject Frames", "KFI")]
             control_choices_image = [(label, value) for label, value in control_choices if value not in ("OVG", "KFI", "V&G")]
             if not msr:
