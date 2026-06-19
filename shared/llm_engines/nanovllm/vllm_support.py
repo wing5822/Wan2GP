@@ -1,3 +1,4 @@
+import copy
 import os
 from typing import Any, Callable, Optional
 
@@ -9,6 +10,14 @@ _TRITON_SMOKE_CACHE = None
 def _env_enabled(name, default=True):
     raw = str(os.environ.get(name, "1" if default else "0")).strip().lower()
     return raw in ("1", "true", "yes", "y", "on")
+
+
+def _is_mps_available():
+    try:
+        import torch
+        return hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    except Exception:
+        return False
 
 
 def _check_triton_runtime_smoke():
@@ -116,6 +125,8 @@ def probe_vllm_runtime(force=False):
 
 def resolve_lm_decoder_engine(requested_engine, engines_available = []):
     requested_engine = str(requested_engine or "").strip().lower()
+    if _is_mps_available():
+        return "legacy"
     probe_result = probe_vllm_runtime()
     supported = bool(probe_result.get("supported", False))
     cg_available = "cg" in engines_available
@@ -140,7 +151,8 @@ def resolve_lm_decoder_engine(requested_engine, engines_available = []):
                                 msg = msg[:220] + "..."
                             reasons.append(f"{check_name}={msg}")
                 reason_text = "; ".join(reasons) if len(reasons) > 0 else "unknown reason"
-                print(f"[LM] Requested decoder engine 'vllm' is not supported at startup ({reason_text}).")
+                # print(f"[LM] Requested decoder engine 'vllm' is not supported at startup ({reason_text}).")
+                print(f"[LM] Requested decoder engine 'vllm' is not supported (triton & flash attention 2 are needed).")
                 _WARNED_REQUESTED_VLLM_NOT_SUPPORTED = True
             return default_engine
     if requested_engine == "":
@@ -153,13 +165,30 @@ def resolve_lm_decoder_engine(requested_engine, engines_available = []):
     return "legacy"
 
 
+def _clear_inductor_cuda_pools():
+    try:
+        from torch._inductor import cudagraph_trees as cgt
+    except Exception:
+        return
+
+    clear_cublass_cache = getattr(cgt, "clear_cublass_cache", None)
+    if callable(clear_cublass_cache):
+        try:
+            clear_cublass_cache()
+        except Exception:
+            pass
+
+
 class NanoVllmTextEngine:
     keep_loaded_for_phase2 = True
 
-    def __init__(self, model, model_path: str, tokenizer):
+    def __init__(self, model, model_path: str, tokenizer, enforce_eager: bool = False, graph_pool_handle=None):
         self.model = model
         self.model_path = model_path
         self.tokenizer = tokenizer
+        self.enforce_eager = bool(enforce_eager)
+        self.graph_pool_handle = graph_pool_handle
+        self.hf_config = getattr(model, "config", None)
         self._llm = None
         self._sampling_params_cls = None
         self._max_model_len_hint = None
@@ -168,11 +197,20 @@ class NanoVllmTextEngine:
         self._last_failure_reason = ""
 
     @staticmethod
-    def _compute_runtime_hints(prompt_len: int, max_tokens: int, cfg_scale: float):
+    def _compute_runtime_hints(prompt_len: int, max_tokens: int, cfg_scale: float, num_seqs: int = 1):
         max_model_len = max(8, int(prompt_len) + int(max_tokens))
-        max_num_seqs = 2 if cfg_scale and cfg_scale > 1.0 else 1
+        max_num_seqs = max(1, int(num_seqs)) * (2 if cfg_scale and cfg_scale > 1.0 else 1)
         max_num_batched_tokens = max_model_len * max_num_seqs
         return max_model_len, max_num_seqs, max_num_batched_tokens
+
+    def _get_min_model_len_hint(self):
+        min_model_len = getattr(self.model, "_prompt_enhancer_min_model_len_hint", None)
+        if min_model_len is None:
+            return 8
+        try:
+            return max(8, int(min_model_len))
+        except Exception:
+            return 8
 
     def _ensure_runtime_capacity(self, max_model_len: int, max_num_seqs: int, max_num_batched_tokens: int):
         if self._max_model_len_hint is None:
@@ -194,12 +232,15 @@ class NanoVllmTextEngine:
         self._max_num_batched_tokens_hint = max_num_batched_tokens
         self.close()
 
-    def reserve_runtime(self, prompt_len: int, max_tokens: int, cfg_scale: float):
+    def reserve_runtime(self, prompt_len: int, max_tokens: int, cfg_scale: float, num_seqs: int = 1):
         req_model_len, req_num_seqs, req_num_batched = self._compute_runtime_hints(
             prompt_len=prompt_len,
             max_tokens=max_tokens,
             cfg_scale=cfg_scale,
+            num_seqs=num_seqs,
         )
+        req_model_len = max(req_model_len, self._get_min_model_len_hint())
+        req_num_batched = max(req_num_batched, req_model_len * req_num_seqs)
         self._ensure_runtime_capacity(req_model_len, req_num_seqs, req_num_batched)
 
     def _ensure_llm(self):
@@ -221,15 +262,24 @@ class NanoVllmTextEngine:
         max_model_len = self._max_model_len_hint or 4096
         max_num_seqs = self._max_num_seqs_hint or 1
         max_num_batched_tokens = self._max_num_batched_tokens_hint or (max_model_len * max_num_seqs)
+        hf_config = self.hf_config
+        if hf_config is not None and bool(getattr(self.model, "_prompt_enhancer_allow_extended_context", False)):
+            requested_max_model_len = int(self._max_model_len_hint or 0)
+            configured_max_position_embeddings = int(getattr(hf_config, "max_position_embeddings", 0) or 0)
+            if requested_max_model_len > configured_max_position_embeddings:
+                hf_config = copy.deepcopy(hf_config)
+                hf_config.max_position_embeddings = requested_max_model_len
         self._llm = LLM(
             model=self.model_path,
-            enforce_eager=False,
+            enforce_eager=self.enforce_eager,
             tensor_parallel_size=1,
             max_model_len=max_model_len,
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
+            hf_config=hf_config,
             tokenizer=self.tokenizer,
             model_object=self.model,
+            graph_pool_handle=self.graph_pool_handle,
         )
         self._sampling_params_cls = SamplingParams
 
@@ -240,6 +290,12 @@ class NanoVllmTextEngine:
             self._llm.reset_runtime_state()
         except Exception:
             pass
+
+    def runtime_cudagraph_enabled(self) -> bool:
+        llm = getattr(self, "_llm", None)
+        runner = getattr(llm, "model_runner", None) if llm is not None else None
+        enforce_eager = bool(getattr(runner, "enforce_eager", self.enforce_eager))
+        return not enforce_eager
 
     def close(self):
         llm = getattr(self, "_llm", None)
@@ -268,6 +324,10 @@ class NanoVllmTextEngine:
             except Exception:
                 pass
         self._sampling_params_cls = None
+        try:
+            _clear_inductor_cuda_pools()
+        except Exception:
+            pass
 
     def __del__(self):
         self.close()
@@ -408,3 +468,121 @@ class NanoVllmTextEngine:
             )
 
         return {"token_ids": token_ids, "text": text}
+
+    def generate_embedded(
+        self,
+        prompt_token_ids: list[int],
+        prompt_embeds,
+        prompt_position_ids,
+        max_tokens: int,
+        temperature: Optional[float],
+        top_p: Optional[float],
+        top_k: Optional[int],
+        cfg_scale: float,
+        seed: Optional[int],
+        use_tqdm: bool = True,
+        release_vram_after: bool = True,
+        ignore_eos: bool = False,
+        position_offset: int = 0,
+        repetition_penalty: float = 1.0,
+    ):
+        results = self.generate_embedded_batch(
+            [{"prompt_token_ids": prompt_token_ids, "prompt_embeds": prompt_embeds, "prompt_position_ids": prompt_position_ids, "position_offset": position_offset}],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            use_tqdm=use_tqdm,
+            release_vram_after=release_vram_after,
+            ignore_eos=ignore_eos,
+            repetition_penalty=repetition_penalty,
+        )
+        return None if not results else results[0]
+
+    def generate_embedded_batch(
+        self,
+        requests: list[dict],
+        *,
+        max_tokens: int,
+        temperature: Optional[float],
+        top_p: Optional[float],
+        top_k: Optional[int],
+        cfg_scale: float,
+        seed: Optional[int],
+        use_tqdm: bool = True,
+        release_vram_after: bool = True,
+        ignore_eos: bool = False,
+        repetition_penalty: float = 1.0,
+    ):
+        """Run several independent embedded prompts concurrently (batched prefill + decode).
+
+        Each request is a dict with `prompt_token_ids`, `prompt_embeds`, `prompt_position_ids`
+        and optional `position_offset`. Results are returned in request order.
+        """
+        if not requests:
+            return []
+        req_model_len, req_num_seqs, req_num_batched = self._compute_runtime_hints(
+            prompt_len=max(len(request["prompt_token_ids"]) for request in requests),
+            max_tokens=max_tokens,
+            cfg_scale=cfg_scale,
+            num_seqs=len(requests),
+        )
+        self._ensure_runtime_capacity(req_model_len, req_num_seqs, req_num_batched)
+        self._ensure_llm()
+        if self._llm is None:
+            return None
+        try:
+            self._llm.reset()
+        except Exception:
+            pass
+
+        seed_value = None
+        if seed is not None:
+            try:
+                seed_value = int(seed)
+            except Exception:
+                seed_value = None
+            if seed_value is not None and seed_value < 0:
+                seed_value = None
+
+        temp = temperature if temperature is not None and temperature > 0 else 1e-5
+        sampling_params = self._sampling_params_cls(
+            temperature=temp,
+            max_tokens=max_tokens,
+            cfg_scale=max(cfg_scale, 1.0),
+            top_k=top_k if top_k is not None and top_k > 0 else None,
+            top_p=top_p if top_p is not None and 0.0 < top_p < 1.0 else None,
+            ignore_eos=bool(ignore_eos),
+            repetition_penalty=float(repetition_penalty or 1.0),
+            seed=seed_value,
+        )
+
+        results = []
+        try:
+            outputs = self._llm.generate_embedded(
+                prompts=[request["prompt_token_ids"] for request in requests],
+                prompt_embeds=[request["prompt_embeds"] for request in requests],
+                prompt_position_ids=[request["prompt_position_ids"] for request in requests],
+                position_offsets=[int(request.get("position_offset", 0) or 0) for request in requests],
+                sampling_params=sampling_params,
+                use_tqdm=use_tqdm,
+            )
+            for output in outputs or []:
+                text, token_ids = self._extract_text_and_tokens(output)
+                if (not text) and token_ids:
+                    try:
+                        text = self.tokenizer.decode(token_ids, skip_special_tokens=False)
+                    except Exception:
+                        text = ""
+                results.append({"token_ids": token_ids, "text": text})
+            self._last_failure_reason = ""
+        except Exception as exc:
+            self._last_failure_reason = str(exc)
+            raise
+        finally:
+            if release_vram_after:
+                self.release_runtime_allocations()
+
+        return results
